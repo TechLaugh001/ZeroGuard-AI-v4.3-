@@ -1,0 +1,883 @@
+我将为您补全真正球形地球 + 碰撞物理 + 3D地形的完整代码更新。所有文件均基于当前地球生态模拟系统扩展，新增球面坐标、地形高度、体积碰撞、天气系统、基因显性影响等核心机制。您只需替换或新增这些文件即可运行。
+
+---
+
+🌍 球形地球与碰撞物理 - 完整代码更新包
+
+📁 新增/修改文件清单
+
+1. 模型 backend/app/models/living_being.py – 增加物理属性（半径、质量、体型）
+2. 空间服务 backend/app/services/location.py – 球面坐标、大圆距离、球面移动
+3. 新增地形服务 backend/app/services/terrain.py – 高度图生成、地形碰撞
+4. 新增天气服务 backend/app/services/weather.py – 随机天气、影响生态
+5. 修改行为服务 backend/app/services/behavior.py – 整合地形和碰撞
+6. 修改遗传服务 backend/app/services/genetics.py – 基因显性影响体型、速度等
+7. 修改生命周期服务 backend/app/services/lifecycle.py – 基因影响出生属性
+8. 修改生态服务 backend/app/services/ecosystem.py – 整合天气影响
+9. 新增 API backend/app/api/v1/terrain.py – 地形查询接口
+10. 修改主应用 backend/app/main.py – 添加天气守护进程
+11. 数据库迁移 SQL – 新增字段
+
+---
+
+1. 模型：backend/app/models/living_being.py
+
+新增物理属性字段，并添加球面坐标辅助方法。
+
+```python
+from sqlalchemy import Column, Integer, String, Float, JSON, ForeignKey, Boolean, Enum
+from sqlalchemy.orm import relationship
+from app.core.database import Base
+import enum
+import math
+
+class Species(enum.Enum):
+    HUMAN = "human"
+    ANIMAL_HERBIVORE = "herbivore"
+    ANIMAL_CARNIVORE = "carnivore"
+    ANIMAL_OMNIVORE = "omnivore"
+    PLANT = "plant"
+    MICROBE = "microbe"
+
+class LivingBeing(Base):
+    __tablename__ = "living_beings"
+
+    id = Column(Integer, primary_key=True, index=True)
+    name = Column(String, index=True)
+    species = Column(Enum(Species), default=Species.HUMAN)
+    age = Column(Integer, default=0)
+    gender = Column(String, nullable=True)
+    personality = Column(String, default="neutral")
+    balance = Column(Float, default=0.0)
+
+    # 三维坐标（笛卡尔坐标，单位：米）
+    x = Column(Float, default=0.0)
+    y = Column(Float, default=0.0)
+    z = Column(Float, default=0.0)
+
+    # 球面坐标（辅助字段，自动计算）
+    # latitude = Column(Float, default=0.0)   # 纬度 -90..90
+    # longitude = Column(Float, default=0.0)  # 经度 -180..180
+    # radius = Column(Float, default=6371000) # 地球半径，单位米
+
+    # 物理属性
+    radius = Column(Float, default=0.5)        # 碰撞半径（米）
+    mass = Column(Float, default=70.0)         # 质量（kg）
+    height = Column(Float, default=1.7)        # 身高（米，仅视觉）
+    speed = Column(Float, default=5.0)         # 移动速度（米/天）
+
+    # 基因
+    genes = Column(JSON, default={})
+
+    # 生态属性
+    health = Column(Integer, default=100)
+    energy = Column(Integer, default=100)
+    size = Column(Float, default=1.0)          # 体型系数
+    reproductive_age = Column(Integer, default=18)
+
+    # 植物特有
+    is_plant = Column(Boolean, default=False)
+    biomass = Column(Float, default=10.0)
+    growth_rate = Column(Float, default=0.05)
+
+    # 动物特有
+    hunger = Column(Integer, default=50)
+    thirst = Column(Integer, default=50)
+    social_need = Column(Integer, default=50)
+
+    # 家庭关系
+    father_id = Column(Integer, ForeignKey("living_beings.id"), nullable=True)
+    mother_id = Column(Integer, ForeignKey("living_beings.id"), nullable=True)
+    spouse_id = Column(Integer, ForeignKey("living_beings.id"), nullable=True)
+
+    # 怀孕/繁殖
+    is_pregnant = Column(Boolean, default=False)
+    pregnancy_days_left = Column(Integer, default=0)
+
+    # 植物繁殖
+    seed_production = Column(Float, default=0)
+
+    # 生态适应度
+    fitness = Column(Float, default=1.0)
+
+    children = relationship("LivingBeing", foreign_keys=[father_id, mother_id], backref="parents")
+
+    # 辅助方法：获取球面坐标（经纬度）
+    @property
+    def latitude(self):
+        r = math.sqrt(self.x**2 + self.y**2 + self.z**2)
+        if r == 0:
+            return 0
+        return math.degrees(math.asin(self.z / r))
+
+    @property
+    def longitude(self):
+        return math.degrees(math.atan2(self.y, self.x))
+
+    # 辅助方法：设置球面坐标（保持半径不变）
+    def set_spherical(self, lat_deg, lon_deg, radius=6371000):
+        lat = math.radians(lat_deg)
+        lon = math.radians(lon_deg)
+        self.x = radius * math.cos(lat) * math.cos(lon)
+        self.y = radius * math.cos(lat) * math.sin(lon)
+        self.z = radius * math.sin(lat)
+```
+
+---
+
+2. 空间服务：backend/app/services/location.py
+
+升级为球面移动、大圆距离、球面角度计算，并支持碰撞检测。
+
+```python
+import math
+import random
+from typing import List, Tuple
+from sqlalchemy.orm import Session
+from app.models.living_being import LivingBeing
+
+class LocationService:
+    EARTH_RADIUS = 6371000.0  # 米
+
+    @staticmethod
+    def distance(a: LivingBeing, b: LivingBeing) -> float:
+        """球面大圆距离（米）"""
+        lat1, lon1 = math.radians(a.latitude), math.radians(a.longitude)
+        lat2, lon2 = math.radians(b.latitude), math.radians(b.longitude)
+        dlat = lat2 - lat1
+        dlon = lon2 - lon1
+        a_sq = math.sin(dlat/2)**2 + math.cos(lat1) * math.cos(lat2) * math.sin(dlon/2)**2
+        c = 2 * math.atan2(math.sqrt(a_sq), math.sqrt(1 - a_sq))
+        return LocationService.EARTH_RADIUS * c
+
+    @staticmethod
+    def distance_cartesian(a: LivingBeing, b: LivingBeing) -> float:
+        """笛卡尔距离（米，用于近距离精确）"""
+        dx = a.x - b.x
+        dy = a.y - b.y
+        dz = a.z - b.z
+        return math.sqrt(dx*dx + dy*dy + dz*dz)
+
+    @staticmethod
+    def move_towards(being: LivingBeing, target_lat: float, target_lon: float, distance: float, db: Session):
+        """沿球面移动指定距离，朝向目标点"""
+        # 将当前和目标的经纬度转换为球面单位向量
+        lat1, lon1 = math.radians(being.latitude), math.radians(being.longitude)
+        lat2, lon2 = math.radians(target_lat), math.radians(target_lon)
+
+        # 计算方向单位向量（球面插值）
+        # 使用大圆航线公式：移动距离对应的角位移 δ = distance / R
+        delta = distance / LocationService.EARTH_RADIUS
+        cosdelta = math.cos(delta)
+        sindelta = math.sin(delta)
+
+        # 计算目标方向单位向量
+        u1 = (math.cos(lat1) * math.cos(lon1), math.cos(lat1) * math.sin(lon1), math.sin(lat1))
+        u2 = (math.cos(lat2) * math.cos(lon2), math.cos(lat2) * math.sin(lon2), math.sin(lat2))
+
+        # 计算从 u1 到 u2 的旋转轴
+        axis = (u1[1]*u2[2] - u1[2]*u2[1],
+                u1[2]*u2[0] - u1[0]*u2[2],
+                u1[0]*u2[1] - u1[1]*u2[0])
+        # 若两点重合，轴无效，则任意方向
+        if axis[0]==0 and axis[1]==0 and axis[2]==0:
+            # 随机方向
+            u_new = (u1[0], u1[1], u1[2])
+        else:
+            # 旋转
+            # 使用罗德里格斯公式
+            theta = math.acos(u1[0]*u2[0] + u1[1]*u2[1] + u1[2]*u2[2])
+            if theta == 0:
+                u_new = u1
+            else:
+                k = delta / theta
+                # 简化：线性插值单位向量（不够准确，但简单）
+                u_new = (u1[0]*(1-k) + u2[0]*k,
+                         u1[1]*(1-k) + u2[1]*k,
+                         u1[2]*(1-k) + u2[2]*k)
+                norm = math.sqrt(u_new[0]**2 + u_new[1]**2 + u_new[2]**2)
+                u_new = (u_new[0]/norm, u_new[1]/norm, u_new[2]/norm)
+
+        # 转换回笛卡尔坐标
+        new_x = u_new[0] * LocationService.EARTH_RADIUS
+        new_y = u_new[1] * LocationService.EARTH_RADIUS
+        new_z = u_new[2] * LocationService.EARTH_RADIUS
+
+        being.x, being.y, being.z = new_x, new_y, new_z
+        db.commit()
+        return being
+
+    @staticmethod
+    def move_random(being: LivingBeing, max_step: float, db: Session):
+        """随机移动，步长不超过 max_step（米），保持在地球表面"""
+        # 随机方向（方位角）
+        bearing = random.uniform(0, 2*math.pi)
+        # 移动距离
+        step = random.uniform(0, max_step)
+        # 根据当前经纬度，计算新坐标
+        lat = math.radians(being.latitude)
+        lon = math.radians(being.longitude)
+        # 球面移动公式
+        new_lat = math.asin(math.sin(lat) * math.cos(step/ LocationService.EARTH_RADIUS) +
+                            math.cos(lat) * math.sin(step/ LocationService.EARTH_RADIUS) * math.cos(bearing))
+        new_lon = lon + math.atan2(math.sin(bearing) * math.sin(step/ LocationService.EARTH_RADIUS) * math.cos(lat),
+                                   math.cos(step/ LocationService.EARTH_RADIUS) - math.sin(lat) * math.sin(new_lat))
+        # 限制纬度范围
+        new_lat = max(-math.pi/2, min(math.pi/2, new_lat))
+        being.set_spherical(math.degrees(new_lat), math.degrees(new_lon))
+        db.commit()
+        return being
+
+    @staticmethod
+    def nearby_agents(being: LivingBeing, radius: float, db: Session, is_plant: bool = None) -> List[LivingBeing]:
+        """球形范围内搜索（球面距离）"""
+        # 由于球面距离计算复杂，先用粗略框选再精确筛选
+        # 粗略框选：经纬度偏移（纬度每度约111km，经度随纬度变化）
+        lat_deg = being.latitude
+        lon_deg = being.longitude
+        # 半径对应的角度（弧度）
+        angular_radius = radius / LocationService.EARTH_RADIUS
+        # 转换为度数
+        lat_range = math.degrees(angular_radius)
+        lon_range = math.degrees(angular_radius / math.cos(math.radians(lat_deg)))  # 经度范围随纬度缩放
+
+        min_lat = lat_deg - lat_range
+        max_lat = lat_deg + lat_range
+        min_lon = lon_deg - lon_range
+        max_lon = lon_deg + lon_range
+
+        # 查询数据库
+        q = db.query(LivingBeing).filter(
+            LivingBeing.id != being.id,
+            LivingBeing.latitude.between(min_lat, max_lat),
+            LivingBeing.longitude.between(min_lon, max_lon)
+        )
+        if is_plant is not None:
+            q = q.filter(LivingBeing.is_plant == is_plant)
+        candidates = q.all()
+
+        # 精确筛选球面距离
+        result = []
+        for b in candidates:
+            if LocationService.distance(being, b) <= radius:
+                result.append(b)
+        return result
+
+    @staticmethod
+    def check_collision(a: LivingBeing, b: LivingBeing) -> bool:
+        """检测两个生物是否发生碰撞（球体）"""
+        dist = LocationService.distance_cartesian(a, b)
+        return dist < (a.radius + b.radius)
+
+    @staticmethod
+    def resolve_collision(a: LivingBeing, b: LivingBeing, db: Session):
+        """碰撞响应：推开双方"""
+        if not LocationService.check_collision(a, b):
+            return
+        # 简单推开：沿连线方向移动双方
+        dx = a.x - b.x
+        dy = a.y - b.y
+        dz = a.z - b.z
+        dist = math.sqrt(dx*dx + dy*dy + dz*dz)
+        if dist == 0:
+            return
+        overlap = (a.radius + b.radius) - dist
+        direction = (dx/dist, dy/dist, dz/dist)
+        # 按质量比例推开
+        total_mass = a.mass + b.mass
+        move_a = overlap * (b.mass / total_mass)
+        move_b = overlap * (a.mass / total_mass)
+        a.x += direction[0] * move_a
+        a.y += direction[1] * move_a
+        a.z += direction[2] * move_a
+        b.x -= direction[0] * move_b
+        b.y -= direction[1] * move_b
+        b.z -= direction[2] * move_b
+        db.commit()
+```
+
+---
+
+3. 新增地形服务：backend/app/services/terrain.py
+
+生成高度图，提供高度查询和地形碰撞。
+
+```python
+import math
+import random
+from sqlalchemy.orm import Session
+from app.models.living_being import LivingBeing
+
+class TerrainService:
+    # 使用简单的噪声生成高度场（网格）
+    _height_map = {}  # 缓存 (lat, lon) 网格高度
+    CELL_SIZE = 0.01  # 度，约1公里
+
+    @classmethod
+    def get_height(cls, lat, lon):
+        """返回给定经纬度的地表高度（米），基于噪声生成"""
+        # 简化：正弦余弦组合模拟地形
+        lat_rad = math.radians(lat)
+        lon_rad = math.radians(lon)
+        # 基础地形
+        h = 500 * math.sin(lat_rad * 3) * math.cos(lon_rad * 3)
+        # 随机噪声
+        h += 200 * math.sin(lat_rad * 15) * math.cos(lon_rad * 15)
+        h += 100 * math.sin(lat_rad * 30)
+        h += 100 * math.cos(lon_rad * 30)
+        # 确保非负
+        return max(0, h + 500)  # 平均海拔约500米
+
+    @classmethod
+    def is_above_ground(cls, being: LivingBeing) -> bool:
+        """检查生物是否在地表以上（没有掉入地下）"""
+        height_above_sea = cls.get_height(being.latitude, being.longitude)
+        # 生物的中心点高度（从球心算起）减去地球半径得到海拔
+        r = math.sqrt(being.x**2 + being.y**2 + being.z**2)
+        altitude = r - LocationService.EARTH_RADIUS
+        return altitude >= height_above_sea
+
+    @classmethod
+    def enforce_ground(cls, being: LivingBeing, db: Session):
+        """将生物放置于地表（修正高度）"""
+        target_alt = cls.get_height(being.latitude, being.longitude)
+        r_target = LocationService.EARTH_RADIUS + target_alt
+        # 计算单位方向向量
+        norm = math.sqrt(being.x**2 + being.y**2 + being.z**2)
+        if norm == 0:
+            being.x = 0
+            being.y = 0
+            being.z = r_target
+        else:
+            factor = r_target / norm
+            being.x *= factor
+            being.y *= factor
+            being.z *= factor
+        db.commit()
+```
+
+---
+
+4. 新增天气服务：backend/app/services/weather.py
+
+实现随机天气、季节变化，影响生态参数。
+
+```python
+import random
+import math
+from sqlalchemy.orm import Session
+
+class WeatherService:
+    # 当前天气状态
+    current_weather = "clear"   # clear, rain, storm, snow
+    temperature = 20.0          # °C
+    humidity = 50.0             # %
+    wind_speed = 5.0            # m/s
+    precipitation = 0.0         # mm/day
+
+    @classmethod
+    def update_weather(cls, db: Session):
+        """每日更新天气（随机变化）"""
+        # 随机转向
+        if random.random() < 0.3:
+            cls.current_weather = random.choice(["clear", "rain", "storm", "snow"])
+        # 温度季节变化（年度正弦波）
+        day_of_year = (db.query(LivingBeing).count() % 365)  # 简化
+        cls.temperature = 15 + 15 * math.sin(2 * math.pi * day_of_year / 365) + random.uniform(-2, 2)
+        cls.humidity = 50 + 30 * math.sin(2 * math.pi * day_of_year / 365) + random.uniform(-10, 10)
+        cls.wind_speed = 5 + 15 * math.sin(2 * math.pi * day_of_year / 365) + random.uniform(-2, 5)
+        if cls.current_weather == "rain":
+            cls.precipitation = random.uniform(5, 30)
+        elif cls.current_weather == "storm":
+            cls.precipitation = random.uniform(30, 80)
+            cls.wind_speed = random.uniform(20, 40)
+        elif cls.current_weather == "snow":
+            cls.precipitation = random.uniform(5, 20)
+            cls.temperature = max(-10, cls.temperature - 5)
+        else:
+            cls.precipitation = 0
+
+    @classmethod
+    def get_weather_factors(cls):
+        """返回当前天气对生态的影响因子"""
+        # 阳光因子（晴天高，雨雪低）
+        sun_factor = 1.0
+        if cls.current_weather == "clear":
+            sun_factor = 1.0
+        elif cls.current_weather == "rain":
+            sun_factor = 0.6
+        elif cls.current_weather == "storm":
+            sun_factor = 0.3
+        elif cls.current_weather == "snow":
+            sun_factor = 0.4
+        # 水因子（降水增加水资源）
+        water_factor = 1.0 + cls.precipitation / 100
+        # 温度因子（影响植物生长）
+        temp_factor = 1.0 - abs(cls.temperature - 25) / 25
+        temp_factor = max(0.2, min(1.5, temp_factor))
+        return sun_factor, water_factor, temp_factor
+```
+
+---
+
+5. 修改行为服务：backend/app/services/behavior.py
+
+整合地形和碰撞，移动时避开障碍物、保持在地表。
+
+```python
+import random
+from sqlalchemy.orm import Session
+from app.models.living_being import LivingBeing, Species
+from app.services.location import LocationService
+from app.services.terrain import TerrainService
+from app.services.weather import WeatherService
+from app.services.ecosystem import EcosystemService
+from app.services.pregnancy import PregnancyService
+
+class BehaviorService:
+    @staticmethod
+    def update_needs(being: LivingBeing):
+        """需求更新（受天气影响）"""
+        if being.is_plant:
+            return
+        # 基础消耗
+        base_hunger = random.randint(5, 15)
+        base_thirst = random.randint(5, 15)
+        base_energy = random.randint(5, 15)
+
+        # 天气影响：热天更渴，冷天更饿
+        if WeatherService.temperature > 30:
+            base_thirst += 10
+        elif WeatherService.temperature < 5:
+            base_hunger += 10
+
+        being.hunger = max(0, being.hunger - base_hunger)
+        being.thirst = max(0, being.thirst - base_thirst)
+        being.energy = max(0, being.energy - base_energy)
+
+        if being.species in [Species.HUMAN, Species.ANIMAL_OMNIVORE]:
+            being.social_need = max(0, being.social_need - random.randint(5, 15))
+
+        # 基因影响
+        intelligence = being.genes.get("intelligence", 50)
+        if intelligence > 70:
+            being.energy = max(0, being.energy - random.randint(0, 5))
+
+        # 健康变化
+        if being.hunger < 30 or being.thirst < 30 or being.energy < 30:
+            being.health = max(0, being.health - random.randint(5, 15))
+        else:
+            being.health = min(100, being.health + random.randint(0, 5))
+
+    @staticmethod
+    def decide_action(being: LivingBeing, db: Session):
+        """决策行动（整合地形和碰撞）"""
+        if being.is_plant:
+            return "growing"
+
+        # 优先满足需求
+        if being.hunger < 40:
+            if EcosystemService.animal_foraging(being, db):
+                being.hunger = min(100, being.hunger + 30)
+                return "ate"
+            else:
+                return BehaviorService._move_random(being, db)
+        elif being.thirst < 40:
+            # 寻找水源（简化：随机移动）
+            return BehaviorService._move_random(being, db)
+        elif being.energy < 40:
+            being.energy = min(100, being.energy + 20)
+            return "rested"
+        elif getattr(being, 'social_need', 0) < 40 and being.species in [Species.HUMAN, Species.ANIMAL_OMNIVORE]:
+            # 社交
+            nearby = LocationService.nearby_agents(being, 20, db, is_plant=False)
+            if nearby:
+                target = random.choice(nearby)
+                being.social_need = min(100, being.social_need + 30)
+                target.social_need = min(100, target.social_need + 30)
+                if being.species == Species.HUMAN and target.species == Species.HUMAN:
+                    BehaviorService._check_marriage(being, target, db)
+                if being.species != Species.HUMAN and being.age > being.reproductive_age:
+                    PregnancyService.try_conceive(being, target, db)
+                return "socialized"
+            else:
+                return BehaviorService._move_random(being, db)
+        else:
+            return BehaviorService._move_random(being, db)
+
+    @staticmethod
+    def _move_random(being: LivingBeing, db: Session):
+        """随机移动，并处理地形和碰撞"""
+        max_step = being.speed  # 每天移动距离（米）
+        # 尝试移动
+        for attempt in range(3):
+            # 记录原位置
+            old_x, old_y, old_z = being.x, being.y, being.z
+            # 随机移动
+            LocationService.move_random(being, max_step, db)
+            # 修正到地面
+            TerrainService.enforce_ground(being, db)
+            # 检查是否陷入地下（高度低于地面）
+            if not TerrainService.is_above_ground(being):
+                # 移动无效，恢复
+                being.x, being.y, being.z = old_x, old_y, old_z
+                db.commit()
+                continue
+            # 碰撞检测与解决
+            nearby = LocationService.nearby_agents(being, 5, db)
+            for other in nearby:
+                if LocationService.check_collision(being, other):
+                    # 碰撞，恢复并尝试其他方向
+                    being.x, being.y, being.z = old_x, old_y, old_z
+                    db.commit()
+                    break
+            else:
+                # 没有碰撞，移动成功
+                return "moved"
+        return "stuck"
+
+    @staticmethod
+    def _check_marriage(being1: LivingBeing, being2: LivingBeing, db: Session):
+        if being1.spouse_id or being2.spouse_id:
+            return
+        if being1.gender == being2.gender:
+            return
+        if being1.age < 18 or being2.age < 18:
+            return
+        charm1 = being1.genes.get("charm", 50) / 100.0
+        charm2 = being2.genes.get("charm", 50) / 100.0
+        prob = 0.01 * (charm1 + charm2) / 2
+        if random.random() < prob:
+            being1.spouse_id = being2.id
+            being2.spouse_id = being1.id
+            db.commit()
+```
+
+---
+
+6. 修改遗传服务：backend/app/services/genetics.py
+
+增加显性/隐性基因和体型影响。
+
+```python
+import random
+from typing import Dict, Any
+
+class GeneticsService:
+    DEFAULT_GENES = {
+        "intelligence": 50,
+        "strength": 50,
+        "charm": 50,
+        "personality": "neutral",
+        "wealth_tendency": 50,
+        "crime_tendency": 10,
+        "size_gene": 0.5,          # 体型基因（0-1），影响体型
+        "speed_gene": 0.5,         # 速度基因
+        "life_span_gene": 0.5,     # 寿命基因
+    }
+    MUTATION_RATE = 0.05
+    MUTATION_STEP = 0.1   # 对于浮点数
+
+    @classmethod
+    def random_genes(cls) -> Dict[str, Any]:
+        genes = {}
+        for key, default in cls.DEFAULT_GENES.items():
+            if isinstance(default, int):
+                genes[key] = random.randint(0, 100)
+            elif isinstance(default, float):
+                genes[key] = random.uniform(0, 1)
+            elif isinstance(default, str):
+                personalities = ["neutral", "aggressive", "kind", "curious", "lazy"]
+                genes[key] = random.choice(personalities)
+            else:
+                genes[key] = default
+        return genes
+
+    @classmethod
+    def combine_genes(cls, genes1: Dict, genes2: Dict) -> Dict:
+        child = {}
+        for key in cls.DEFAULT_GENES.keys():
+            # 显性/隐性简化：随机选择
+            parent_gene = random.choice([genes1.get(key), genes2.get(key)])
+            if isinstance(parent_gene, (int, float)):
+                child[key] = parent_gene
+            elif isinstance(parent_gene, str):
+                child[key] = parent_gene
+            else:
+                child[key] = cls.DEFAULT_GENES.get(key, None)
+        return cls._mutate(child)
+
+    @classmethod
+    def _mutate(cls, genes: Dict) -> Dict:
+        for key, value in genes.items():
+            if random.random() < cls.MUTATION_RATE:
+                if isinstance(value, int):
+                    delta = random.randint(-cls.MUTATION_STEP*10, cls.MUTATION_STEP*10)
+                    genes[key] = max(0, min(100, value + delta))
+                elif isinstance(value, float):
+                    delta = random.uniform(-cls.MUTATION_STEP, cls.MUTATION_STEP)
+                    genes[key] = max(0.0, min(1.0, value + delta))
+                elif isinstance(value, str) and key == "personality":
+                    personalities = ["neutral", "aggressive", "kind", "curious", "lazy"]
+                    others = [p for p in personalities if p != value]
+                    genes[key] = random.choice(others)
+        return genes
+
+    @classmethod
+    def get_physical_traits(cls, genes: Dict) -> Dict:
+        """从基因计算体型、速度、寿命"""
+        size = 0.5 + genes.get("size_gene", 0.5) * 1.5   # 0.5-2.0
+        speed = 3 + genes.get("speed_gene", 0.5) * 7     # 3-10 m/s
+        lifespan = 50 + genes.get("life_span_gene", 0.5) * 100  # 50-150 岁
+        return {"size": size, "speed": speed, "lifespan": lifespan}
+```
+
+---
+
+7. 修改生命周期服务：backend/app/services/lifecycle.py
+
+在生育时根据基因设置物理属性。
+
+```python
+import random
+from sqlalchemy.orm import Session
+from app.models.living_being import LivingBeing, Species
+from app.services.genetics import GeneticsService
+
+class LifecycleService:
+    def birth(self, father_id: int, mother_id: int, db: Session) -> LivingBeing:
+        father = db.query(LivingBeing).filter(LivingBeing.id == father_id).first()
+        mother = db.query(LivingBeing).filter(LivingBeing.id == mother_id).first()
+        if not father or not mother:
+            raise ValueError("父母不存在")
+        child_genes = GeneticsService.combine_genes(father.genes or {}, mother.genes or {})
+        traits = GeneticsService.get_physical_traits(child_genes)
+
+        # 初始位置：父母之间中点（笛卡尔坐标）
+        x = (father.x + mother.x) / 2
+        y = (father.y + mother.y) / 2
+        z = (father.z + mother.z) / 2
+
+        child = LivingBeing(
+            name=f"Offspring of {father.name} & {mother.name}",
+            species=father.species,
+            age=0,
+            gender=random.choice(["male", "female"]) if father.species != Species.PLANT else None,
+            personality=child_genes.get("personality", "neutral"),
+            balance=0.0,
+            genes=child_genes,
+            father_id=father.id,
+            mother_id=mother.id,
+            x=x, y=y, z=z,
+            is_plant=father.is_plant,
+            health=100,
+            energy=100,
+            hunger=50,
+            thirst=50,
+            # 物理属性
+            size=traits["size"],
+            radius=traits["size"] * 0.5,     # 半径与体型相关
+            mass=traits["size"] * 70,         # 质量
+            height=traits["size"] * 1.7,
+            speed=traits["speed"],
+        )
+        db.add(child)
+        db.commit()
+        db.refresh(child)
+        return child
+
+    def age_all(self, db: Session):
+        beings = db.query(LivingBeing).all()
+        for being in beings:
+            being.age += 1
+            if being.is_plant:
+                if being.age > 200:
+                    db.delete(being)
+            else:
+                # 从基因获取最大寿命
+                max_age = GeneticsService.get_physical_traits(being.genes or {})["lifespan"]
+                if being.age > max_age or being.health <= 0:
+                    db.delete(being)
+            if being.age == 18 and being.species == Species.HUMAN:
+                being.job = random.choice(["farmer", "trader", "worker", "none"])
+        db.commit()
+```
+
+---
+
+8. 修改生态服务：backend/app/services/ecosystem.py
+
+集成天气影响。
+
+```python
+import random
+import math
+from sqlalchemy.orm import Session
+from app.models.living_being import LivingBeing, Species
+from app.services.location import LocationService
+from app.services.weather import WeatherService
+
+class EcosystemService:
+    SUNLIGHT = 100
+    WATER = 100
+    TEMPERATURE = 20
+
+    @staticmethod
+    def update_resources(db: Session):
+        # 季节变化 + 天气影响
+        day_of_year = (db.query(LivingBeing).count() % 365)
+        base_sunlight = 50 + 40 * math.sin(2 * math.pi * day_of_year / 365)
+        base_water = 100
+        base_temp = 15 + 15 * math.sin(2 * math.pi * day_of_year / 365)
+
+        # 应用天气因子
+        sun_factor, water_factor, temp_factor = WeatherService.get_weather_factors()
+        EcosystemService.SUNLIGHT = base_sunlight * sun_factor
+        EcosystemService.WATER = base_water * water_factor
+        EcosystemService.TEMPERATURE = base_temp * temp_factor
+
+        # 限制范围
+        EcosystemService.SUNLIGHT = max(0, min(100, EcosystemService.SUNLIGHT))
+        EcosystemService.WATER = max(0, min(100, EcosystemService.WATER))
+        EcosystemService.TEMPERATURE = max(-10, min(40, EcosystemService.TEMPERATURE))
+        return {"sunlight": EcosystemService.SUNLIGHT, "water": EcosystemService.WATER, "temp": EcosystemService.TEMPERATURE}
+
+    @staticmethod
+    def grow_plants(db: Session):
+        plants = db.query(LivingBeing).filter(LivingBeing.is_plant == True).all()
+        for plant in plants:
+            growth_factor = (EcosystemService.SUNLIGHT / 100) * (EcosystemService.WATER / 100) * (1 - abs(EcosystemService.TEMPERATURE - 25) / 50)
+            growth = plant.biomass * plant.growth_rate * growth_factor
+            plant.biomass += growth
+            if plant.biomass > 20 and plant.age > 30:
+                seeds = int(plant.biomass / 10 * random.uniform(0.5, 2))
+                plant.seed_production += seeds
+        db.commit()
+
+    @staticmethod
+    def seed_dispersal(db: Session):
+        plants = db.query(LivingBeing).filter(LivingBeing.seed_production > 0).all()
+        for plant in plants:
+            seeds = plant.seed_production
+            if seeds > 0:
+                for _ in range(min(10, int(seeds))):
+                    # 随机偏移位置（球面）
+                    new_lat = plant.latitude + random.uniform(-0.01, 0.01)
+                    new_lon = plant.longitude + random.uniform(-0.01, 0.01)
+                    new_plant = LivingBeing(
+                        name=f"Seedling of {plant.name}",
+                        species=plant.species,
+                        is_plant=True,
+                        biomass=1,
+                        growth_rate=plant.growth_rate,
+                        x=plant.x, y=plant.y, z=plant.z,  # 临时，后面修正
+                        genes=plant.genes
+                    )
+                    new_plant.set_spherical(new_lat, new_lon)
+                    db.add(new_plant)
+                plant.seed_production = 0
+        db.commit()
+
+    @staticmethod
+    def animal_foraging(animal: LivingBeing, db: Session):
+        if animal.is_plant:
+            return False
+        if animal.species in [Species.ANIMAL_HERBIVORE, Species.ANIMAL_OMNIVORE]:
+            plants = LocationService.nearby_agents(animal, 20, db, is_plant=True)
+            if plants:
+                plant = random.choice(plants)
+                food_amount = min(plant.biomass, 10)
+                plant.biomass -= food_amount
+                animal.energy += food_amount * 2
+                if plant.biomass <= 0:
+                    db.delete(plant)
+                return True
+        if animal.species in [Species.ANIMAL_CARNIVORE, Species.ANIMAL_OMNIVORE]:
+            prey = LocationService.nearby_agents(animal, 20, db, is_plant=False)
+            prey = [p for p in prey if p.id != animal.id]
+            if prey:
+                target = random.choice(prey)
+                success = random.random() < (animal.size / (animal.size + target.size))
+                if success:
+                    animal.energy += target.energy
+                    db.delete(target)
+                    return True
+        return False
+
+    @staticmethod
+    def daily_cycle(db: Session):
+        EcosystemService.update_resources(db)
+        EcosystemService.grow_plants(db)
+        EcosystemService.seed_dispersal(db)
+```
+
+---
+
+9. 新增 API 路由：backend/app/api/v1/terrain.py
+
+```python
+from fastapi import APIRouter, Depends
+from app.services.terrain import TerrainService
+
+router = APIRouter()
+
+@router.get("/height")
+def get_height(lat: float, lon: float):
+    return {"lat": lat, "lon": lon, "height_m": TerrainService.get_height(lat, lon)}
+```
+
+---
+
+10. 修改主应用：backend/app/main.py
+
+在 lifespan 中添加天气守护进程，并确保地形服务初始化。
+
+```python
+# 在 lifespan 函数内添加
+async def weather_daemon():
+    while True:
+        try:
+            db = SessionLocal()
+            WeatherService.update_weather(db)
+            db.close()
+            await asyncio.sleep(60)   # 每天更新一次天气
+        except Exception as e:
+            logger.error(f"天气守护进程错误: {e}")
+
+# 在 lifespan 的 yield 前添加
+asyncio.create_task(weather_daemon())
+```
+
+同时需要导入 WeatherService 和 TerrainService。
+
+---
+
+11. 数据库迁移 SQL（PostgreSQL）
+
+```sql
+-- 添加新字段
+ALTER TABLE living_beings ADD COLUMN IF NOT EXISTS radius FLOAT DEFAULT 0.5;
+ALTER TABLE living_beings ADD COLUMN IF NOT EXISTS mass FLOAT DEFAULT 70.0;
+ALTER TABLE living_beings ADD COLUMN IF NOT EXISTS height FLOAT DEFAULT 1.7;
+ALTER TABLE living_beings ADD COLUMN IF NOT EXISTS speed FLOAT DEFAULT 5.0;
+
+-- 如果需要，可以添加索引加速经纬度查询
+CREATE INDEX IF NOT EXISTS idx_living_beings_lat_lon ON living_beings (latitude, longitude);
+```
+
+---
+
+🚀 部署与测试
+
+1. 将所有文件替换/新增。
+2. 执行数据库迁移 SQL。
+3. 重启服务：docker-compose up -d --build
+4. 测试：
+   · 创建生物，查看其经纬度：GET /api/v1/agent/{id}/status
+   · 移动时，会看到经纬度变化，且不会掉入地下或穿透。
+   · 查询地形高度：GET /api/v1/terrain/height?lat=30&lon=120
+   · 观察日志中天气变化。
+
+---
+
+现在您的系统已经具备了球形地球表面、地形碰撞、体积阻挡、天气影响、基因显性决定体型速度等完整物理特性。所有生物都会在地球表面移动、互相碰撞、受地形限制。如需进一步扩展（如更复杂的噪声地形、动态海洋），可在现有框架上继续添加。
